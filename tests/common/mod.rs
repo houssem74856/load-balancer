@@ -14,7 +14,7 @@ use hyper_util::rt::TokioIo;
 use std::{
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -63,8 +63,9 @@ pub async fn wait_until(mut condition: impl AsyncFnMut() -> bool) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 enum Behavior {
+    #[default]
     Normal,
     Close,
     Hang,
@@ -78,7 +79,6 @@ async fn handle_connection(
     state: Arc<MockState>,
     connection_counted: Arc<AtomicBool>,
     name: &'static str,
-    behavior: Behavior,
 ) -> Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
     // health checker hits "/", we shouldn't count them, and the test can make them fail if it wants
     if req.uri().path() == "/" {
@@ -96,6 +96,8 @@ async fn handle_connection(
     if !connection_counted.swap(true, Ordering::Relaxed) {
         state.connection_count.fetch_add(1, Ordering::Relaxed);
     }
+
+    let behavior = *state.behavior.lock().unwrap();
 
     match behavior {
         Behavior::Normal => Ok(Response::new(Full::new(Bytes::from(name)))),
@@ -135,6 +137,7 @@ struct MockState {
     request_count: AtomicUsize,
     connection_count: AtomicUsize,
     fail_health_checks: AtomicBool,
+    behavior: Mutex<Behavior>,
 }
 
 pub struct MockBackend {
@@ -185,12 +188,25 @@ impl MockBackend {
         Self::start(name, Behavior::CloseAfterResponse).await
     }
 
+    pub fn make_normal(&self) {
+        *self.state.behavior.lock().unwrap() = Behavior::Normal;
+    }
+
+    pub fn make_closing(&self) {
+        *self.state.behavior.lock().unwrap() = Behavior::Close;
+    }
+
+    pub fn make_hanging(&self) {
+        *self.state.behavior.lock().unwrap() = Behavior::Hang;
+    }
+
     async fn start(name: &'static str, behavior: Behavior) -> Self {
         let addr = SocketAddr::from(([127, 0, 0, 1], 0));
         let listener = TcpListener::bind(addr).await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
 
         let state = Arc::new(MockState::default());
+        *state.behavior.lock().unwrap() = behavior;
         let state_clone = Arc::clone(&state);
 
         tokio::task::spawn(async move {
@@ -214,7 +230,6 @@ impl MockBackend {
                             Arc::clone(&state),
                             Arc::clone(&connection_counted),
                             name,
-                            behavior,
                         )
                     });
 

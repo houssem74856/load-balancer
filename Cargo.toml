@@ -12,3 +12,4 @@ arc-swap = "1.9.2"
 
 [dev-dependencies]
 reqwest = "0.13.5"
+rand = "0.10.4"

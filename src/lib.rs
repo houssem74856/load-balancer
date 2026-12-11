@@ -243,6 +243,12 @@ async fn handle_connection(
                 break;
             }
             Ok(Err(e)) => {
+                //e.is_user() returns true if the error came from the user request body, in that case the backend shouldn't be blamed for it
+                if e.is_user() {
+                    eprintln!("client request body failed: {:?}", e);
+                    return Ok(error_response(400, "client request body failed"));
+                }
+
                 eprintln!("sending request to {} failed: {:?}", backend_addr, e);
 
                 tried_backends.push(backend_addr);
