@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::net::TcpStream;
+use tracing::{Instrument, debug, info, instrument, warn};
 
 const HEALTH_CHECK_PATH: &str = "/";
 const HEALTH_CHECK_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -20,6 +21,7 @@ fn response_validator(res: Response<Incoming>) -> bool {
     res.status().is_success()
 }
 
+#[instrument(skip_all, fields(backend = %backend_addr))]
 async fn http_health_check(backend_addr: &str) -> bool {
     let stream = match tokio::time::timeout(
         HEALTH_CHECK_CONNECT_TIMEOUT,
@@ -28,19 +30,33 @@ async fn http_health_check(backend_addr: &str) -> bool {
     .await
     {
         Ok(Ok(s)) => s,
-        _ => return false,
+        Ok(Err(e)) => {
+            debug!(error = %e, "health check: connect failed");
+            return false;
+        }
+        Err(_) => {
+            debug!("health check: connect timed out");
+            return false;
+        }
     };
     let io = TokioIo::new(stream);
     let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
         Ok((s, conn)) => (s, conn),
-        Err(_) => return false,
+        Err(e) => {
+            debug!(error = ?e, "health check: handshake failed");
+            return false;
+        }
     };
 
-    tokio::task::spawn(async move {
-        if let Err(err) = conn.await {
-            eprintln!("Connection failed: {:?}", err);
+    // a spawned task does not inherit the current span, so we attach it with .in_current_span()
+    tokio::task::spawn(
+        async move {
+            if let Err(e) = conn.await {
+                warn!(error = ?e, "health check connection failed");
+            }
         }
-    });
+        .in_current_span(),
+    );
 
     let req = Request::builder()
         .method("GET")
@@ -50,8 +66,22 @@ async fn http_health_check(backend_addr: &str) -> bool {
         .unwrap();
 
     match tokio::time::timeout(HEALTH_CHECK_RESPONSE_TIMEOUT, sender.send_request(req)).await {
-        Ok(Ok(res)) => response_validator(res),
-        _ => false,
+        Ok(Ok(res)) => {
+            let status = res.status();
+            let ok = response_validator(res);
+            if !ok {
+                debug!(%status, "health check: unvalid response");
+            }
+            ok
+        }
+        Ok(Err(e)) => {
+            debug!(error = ?e, "health check: request failed");
+            false
+        }
+        Err(_) => {
+            debug!("health check: response timed out");
+            false
+        }
     }
 }
 
@@ -60,6 +90,10 @@ pub async fn start_health_checker(
     interval: Duration,
     connection_pools: Arc<ConnectionPools>,
 ) {
+    info!(
+        interval_ms = interval.as_millis() as u64,
+        "health checker started"
+    );
     let mut ticker = tokio::time::interval(interval);
 
     loop {
@@ -88,6 +122,15 @@ pub async fn start_health_checker(
                 .health_check_consecutive_failures
                 .load(Ordering::Relaxed);
 
+            debug!(
+                backend = %backend.addr,
+                passed,
+                was_healthy,
+                consecutive_successes,
+                consecutive_failures,
+                "health check finished"
+            );
+
             if passed {
                 if !was_healthy {
                     let new_consecutive_successes = consecutive_successes.saturating_add(1);
@@ -95,7 +138,7 @@ pub async fn start_health_checker(
                         .health_check_consecutive_successes
                         .store(new_consecutive_successes, Ordering::Relaxed);
                     if new_consecutive_successes >= CONSECUTIVE_SUCCESSES_TO_MARK_HEALTHY {
-                        println!("backend {} {}", backend.addr, "is back up");
+                        info!(backend = %backend.addr, "backend is back up");
 
                         backend.healthy.store(true, Ordering::Relaxed);
                         backend
@@ -114,7 +157,7 @@ pub async fn start_health_checker(
                         .health_check_consecutive_failures
                         .store(new_consecutive_failures, Ordering::Relaxed);
                     if new_consecutive_failures >= CONSECUTIVE_FAILURES_TO_MARK_UNHEALTHY {
-                        eprintln!("backend {} {}", backend.addr, "went down");
+                        warn!(backend = %backend.addr, "backend went down");
 
                         backend.healthy.store(false, Ordering::Relaxed);
                         backend

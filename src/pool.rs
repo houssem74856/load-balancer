@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
+use tracing::{Instrument, debug, info_span, instrument, warn};
 
 pub struct PooledConnection {
     sender: SendRequest<BoxBody<Bytes, hyper::Error>>,
@@ -38,6 +39,7 @@ impl ConnectionPools {
         }
     }
 
+    #[instrument(skip_all, fields(backend = %backend_addr))]
     pub async fn get_connection(
         &self,
         backend_addr: &str,
@@ -55,17 +57,23 @@ impl ConnectionPools {
         */
         let mut option_pooled_connection = {
             let mut connections = connections_mutex.lock().unwrap();
+            let before = connections.len();
             connections.retain(|c| c.last_used.elapsed() < self.idle_timeout);
+            let evicted = before - connections.len();
+            if evicted > 0 {
+                debug!(evicted, "evicted idle connections from pool");
+            }
             connections.pop()
         };
 
         while let Some(mut pooled) = option_pooled_connection {
             match pooled.sender.ready().await {
                 Ok(_) => {
+                    debug!("reusing pooled connection");
                     return Ok(pooled.sender);
                 }
                 Err(e) => {
-                    eprintln!("sender not ready: {}", e);
+                    debug!(error = %e, "pooled connection not ready, discarding");
                 }
             }
 
@@ -79,12 +87,19 @@ impl ConnectionPools {
             .await??;
         let io = TokioIo::new(stream);
         let (sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+        debug!("opened new connection");
 
-        tokio::task::spawn(async move {
-            if let Err(err) = conn.await {
-                eprintln!("Connection failed: {:?}", err);
+        /*this task lives as long as the pooled connection, and the connection is reused by many
+        requests, so using the per request span is wrong, instead we use a per backend one*/
+        let conn_span = info_span!("backend_connection", backend = %backend_addr);
+        tokio::task::spawn(
+            async move {
+                if let Err(err) = conn.await {
+                    warn!(error = ?err, "backend connection failed");
+                }
             }
-        });
+            .instrument(conn_span),
+        );
 
         Ok(sender)
     }
@@ -102,6 +117,9 @@ impl ConnectionPools {
                     sender,
                     last_used: Instant::now(),
                 });
+                debug!(backend = %backend_addr, idle = connections.len(), "returned connection to pool");
+            } else {
+                debug!(backend = %backend_addr, max = self.max_idle_per_host, "pool full, dropping connection");
             }
         }
     }
@@ -109,7 +127,9 @@ impl ConnectionPools {
     pub fn empty_backend_connections(&self, backend_addr: &String) {
         if let Some(connections_mutex) = self.pools.load().get(backend_addr) {
             let mut connections = connections_mutex.lock().unwrap();
+            let dropped = connections.len();
             connections.clear();
+            debug!(backend = %backend_addr, dropped, "emptied connection pool");
         }
     }
 }

@@ -17,13 +17,13 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, Version};
 use hyper_util::rt::TokioIo;
-use std::println;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+use tracing::{debug, error, info, instrument, warn};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -44,7 +44,7 @@ fn error_response(status: u16, msg: &str) -> Response<BoxBody<Bytes, hyper::Erro
     Response::builder()
         .status(status)
         .body(
-            Full::new(Bytes::from(msg.to_string()))
+            Full::new(Bytes::from(Bytes::from(format!("{msg}\n"))))
                 .map_err(|e| match e {})
                 .boxed(),
         )
@@ -112,6 +112,7 @@ async fn get_connection<'a>(
     let mut attempt_idx = 0;
     while (tried_backends.len() as u8) < MAX_RETRY_ATTEMPTS_FOR_GET_CONNECTION {
         if attempt_idx > 0 && !retry_budget.try_withdraw() {
+            warn!("retry budget exhausted while getting a connection");
             break;
         }
         attempt_idx += 1;
@@ -121,13 +122,13 @@ async fn get_connection<'a>(
             .collect::<Vec<_>>();
 
         if ready_for_use_backends.is_empty() {
-            eprintln!("no enabled healthy backend available");
+            warn!("no enabled healthy backend available");
             return Err(ConnectionError::NoEnabledHealthyBackend);
         }
 
         let backend = ready_for_use_backends
             [index.fetch_add(1, Ordering::Relaxed) % ready_for_use_backends.len()];
-        println!("routing to: {}", backend.addr);
+        debug!(backend = %backend.addr, attempt = attempt_idx, "routing to backend");
 
         match connection_pools.get_connection(&backend.addr).await {
             Ok(s) => {
@@ -135,13 +136,14 @@ async fn get_connection<'a>(
                 break;
             }
             Err(e) => {
-                eprintln!("failed to get connection to {}: {:?}", backend.addr, e);
+                warn!(backend = %backend.addr, error = ?e, "failed to get connection to backend");
 
                 tried_backends.push(&backend.addr);
 
                 if backend.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1
                     >= MAX_CONSECUTIVE_FAILURES_FOR_A_BACKEND
                 {
+                    warn!(backend = %backend.addr, "too many consecutive failures, marking backend unhealthy");
                     backend.healthy.store(false, Ordering::Relaxed);
                     connection_pools.empty_backend_connections(&backend.addr)
                 }
@@ -155,6 +157,11 @@ async fn get_connection<'a>(
     };
 }
 
+// #[instrument] puts logs from each run of this fn in their own span, `skip_all` stops the macro from attaching all fn arguments to the span
+#[instrument(
+    skip_all,
+    fields(method = %req.method(), uri = %req.uri())
+)]
 async fn handle_connection(
     req: Request<hyper::body::Incoming>,
     backends: Arc<Vec<Backend>>,
@@ -164,10 +171,10 @@ async fn handle_connection(
     request_timeout: Duration,
 ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, Box<dyn std::error::Error + Send + Sync>> {
     //note: using BoxBody so I can return Incoming (streaming) to the client, while also being able to return Full responses for stuff like no healthy backend and stuff, which can't be done with Incoming only
-    println!("{:?}", req);
+    debug!(version = ?req.version(), headers = ?req.headers(), "incoming request");
 
     if !backends.iter().any(|b| b.is_enabled_and_healthy()) {
-        eprintln!("no enabled healthy backend available");
+        warn!("no enabled healthy backend available");
         return Ok(error_response(503, "no healthy backend available"));
     }
 
@@ -180,7 +187,7 @@ async fn handle_connection(
         match handle_body(body).await {
             Ok(rb) => rb,
             Err(e) => {
-                eprintln!("stream error: {:?}", e);
+                warn!(error = ?e, "stream error");
                 return Ok(error_response(400, "recieve request failed"));
             }
         }
@@ -199,6 +206,7 @@ async fn handle_connection(
     let mut tried_backends = Vec::new();
     for attempt_idx in 0..attempts_allowed {
         if attempt_idx > 0 && !retry_budget.try_withdraw() {
+            warn!(attempt = attempt_idx, "retry budget exhausted");
             break;
         }
 
@@ -216,6 +224,7 @@ async fn handle_connection(
                 return Ok(error_response(503, "no healthy backend available"));
             }
             Err(ConnectionError::CouldNotConnect) => {
+                error!("could not connect to any backend");
                 return Ok(error_response(502, "could not connect to backend"));
             }
         };
@@ -245,30 +254,37 @@ async fn handle_connection(
             Ok(Err(e)) => {
                 //e.is_user() returns true if the error came from the user request body, in that case the backend shouldn't be blamed for it
                 if e.is_user() {
-                    eprintln!("client request body failed: {:?}", e);
+                    debug!(error = ?e, "client request body failed");
                     return Ok(error_response(400, "client request body failed"));
                 }
 
-                eprintln!("sending request to {} failed: {:?}", backend_addr, e);
+                warn!(backend = %backend_addr, attempt = attempt_idx, error = ?e, "sending request to backend failed");
 
                 tried_backends.push(backend_addr);
 
                 if backend_consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1
                     >= MAX_CONSECUTIVE_FAILURES_FOR_A_BACKEND
                 {
+                    warn!(backend = %backend_addr, "too many consecutive failures, marking backend unhealthy");
                     backend_healthy.store(false, Ordering::Relaxed);
                     connection_pools.empty_backend_connections(backend_addr)
                 }
                 last_error = Some(RequestError::Failed);
             }
             Err(_) => {
-                eprintln!("request to {} timed out", backend_addr);
+                warn!(
+                    backend = %backend_addr,
+                    attempt = attempt_idx,
+                    timeout_ms = request_timeout.as_millis() as u64,
+                    "request to backend timed out"
+                );
 
                 tried_backends.push(backend_addr);
 
                 if backend_consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1
                     >= MAX_CONSECUTIVE_FAILURES_FOR_A_BACKEND
                 {
+                    warn!(backend = %backend_addr, "too many consecutive failures, marking backend unhealthy");
                     backend_healthy.store(false, Ordering::Relaxed);
                     connection_pools.empty_backend_connections(backend_addr)
                 }
@@ -281,12 +297,16 @@ async fn handle_connection(
         Some(r) => (r, sender.unwrap(), &backend.as_ref().unwrap().addr),
         None => match last_error.unwrap() {
             RequestError::Failed => {
+                error!(
+                    "all attempts failed: last backend tried closed connection or failed mid-request"
+                );
                 return Ok(error_response(
                     502,
                     "backend closed connection or failed mid-request",
                 ));
             }
             RequestError::TimedOut => {
+                error!("all attempts failed: last tried backend timed out");
                 return Ok(error_response(504, "request to backend timed out"));
             }
         },
@@ -298,7 +318,7 @@ async fn handle_connection(
 
     *res.version_mut() = Version::HTTP_11;
 
-    println!("response status: {}", res.status());
+    debug!(backend = %backend_addr, status = %res.status(), "response status");
 
     Ok(res.map(|b| b.boxed()))
 }
@@ -312,7 +332,7 @@ async fn handle_admin_commands(
         let mut stream = match admin_listener.accept().await {
             Ok((stream, _)) => stream,
             Err(e) => {
-                eprintln!("admin: accept error: {}", e);
+                error!(error = %e, "admin: accept error");
                 continue;
             }
         };
@@ -324,7 +344,7 @@ async fn handle_admin_commands(
             let bytes_read = match stream.read(&mut buffer).await {
                 Ok(bytes_read) => bytes_read,
                 Err(e) => {
-                    eprintln!("admin: read error: {}", e);
+                    warn!(error = %e, "admin: read error");
                     return;
                 }
             };
@@ -343,9 +363,11 @@ async fn handle_admin_commands(
                         Some(backend) => {
                             if act == b"enable" {
                                 backend.enable();
+                                info!(backend = %backend.addr, "admin: backend enabled");
                                 b"success: backend enabled"
                             } else if act == b"disable" {
                                 backend.disable();
+                                info!(backend = %backend.addr, "admin: backend disabled");
                                 b"success: backend disabled"
                             } else {
                                 backends.rcu(|current_backends| {
@@ -363,10 +385,18 @@ async fn handle_admin_commands(
 
                                     Arc::new(new_pools)
                                 });
+                                info!(backend = %backend.addr, "admin: backend removed");
                                 b"success: backend removed"
                             }
                         }
-                        None => b"error: no matching backend found",
+                        None => {
+                            warn!(
+                                action = %String::from_utf8_lossy(act),
+                                backend = %String::from_utf8_lossy(addr),
+                                "admin: no matching backend found"
+                            );
+                            b"error: no matching backend found"
+                        }
                     }
                 }
                 (Some(act), Some(addr)) if act == b"add" => match std::str::from_utf8(addr) {
@@ -374,6 +404,7 @@ async fn handle_admin_commands(
                         let already_exists = backends.load().iter().any(|b| b.addr == addr);
 
                         if already_exists {
+                            warn!(backend = %addr, "admin: address exists already");
                             b"error: address exists already"
                         } else {
                             connection_pools.pools.rcu(|current_pools| {
@@ -392,12 +423,19 @@ async fn handle_admin_commands(
                                 Arc::new(new_backends)
                             });
 
+                            info!(backend = %addr, "admin: backend added");
                             b"success: backend added"
                         }
                     }
-                    Err(_) => b"error: address syntax error",
+                    Err(_) => {
+                        warn!("admin: address syntax error");
+                        b"error: address syntax error"
+                    }
                 },
-                _ => b"error: syntax error",
+                _ => {
+                    warn!("admin: syntax error");
+                    b"error: syntax error"
+                }
             };
 
             let _ = stream.write_all(response).await;
@@ -412,6 +450,13 @@ pub async fn run(
     admin_listener: TcpListener,
     backends_addresses: Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    info!(
+        lb_addr = ?listener.local_addr(),
+        admin_addr = ?admin_listener.local_addr(),
+        backends = ?backends_addresses,
+        "starting load balancer"
+    );
+
     let backends_addresses = backends_addresses
         .iter()
         .map(String::as_str)
@@ -451,7 +496,7 @@ pub async fn run(
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
             Err(e) => {
-                eprintln!("Accept error: {}", e);
+                error!(error = %e, "accept error");
                 continue;
             }
         };
@@ -473,8 +518,8 @@ pub async fn run(
                 )
             });
 
-            if let Err(err) = http1::Builder::new().serve_connection(io, service).await {
-                eprintln!("Error serving connection: {:?}", err);
+            if let Err(e) = http1::Builder::new().serve_connection(io, service).await {
+                warn!(error = ?e, "error serving connection");
             }
         });
     }

@@ -2,6 +2,7 @@ use http_body_util::{BodyExt, combinators::BoxBody};
 use hyper::body::{Body, Bytes, Frame, Incoming};
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use tracing::debug;
 
 const MAX_BUFFER_BYTES: usize = 1024 * 1024; // 1MB
 const MAX_RETRY_ATTEMPTS_FOR_SEND_RETRIABLE_BODY: u8 = 3;
@@ -69,6 +70,11 @@ pub async fn handle_body(
     let buffered_bytes = Bytes::from(buffered_bytes);
 
     if exceeded {
+        debug!(
+            buffered = buffered_bytes.len(),
+            limit = MAX_BUFFER_BYTES,
+            "request body over buffer limit, streaming without retries"
+        );
         Ok(RequestBody::OneShot(
             PrefixBody {
                 prefix: Some(buffered_bytes),
@@ -77,6 +83,10 @@ pub async fn handle_body(
             .boxed(),
         ))
     } else {
+        debug!(
+            size = buffered_bytes.len(),
+            "request body buffered, retriable"
+        );
         Ok(RequestBody::Retriable {
             bytes: buffered_bytes,
         })
