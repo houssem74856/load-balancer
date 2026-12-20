@@ -65,6 +65,7 @@ async fn lb_survives_random_backend_failures_and_recovers() {
     let config = Config {
         health_check_interval: Duration::from_millis(100),
         request_timeout: Duration::from_millis(300),
+        ..Config::default()
     };
     let (lb_addr, _) =
         start_lb_with_config(backends.iter().map(|b| b.address.clone()).collect(), config).await;

@@ -17,18 +17,27 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, Version};
 use hyper_util::rt::TokioIo;
+use rand::RngExt;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tracing::{debug, error, info, instrument, warn};
 
 #[derive(Debug, Clone)]
+pub enum BackendPickerKind {
+    RoundRobin,
+    P2cPeakEwma,
+}
+
+#[derive(Debug, Clone)]
 pub struct Config {
     pub health_check_interval: Duration,
     pub request_timeout: Duration,
+    pub backend_picker: BackendPickerKind,
+    pub ewma_tau: Duration,
 }
 
 impl Default for Config {
@@ -36,6 +45,8 @@ impl Default for Config {
         Config {
             health_check_interval: Duration::from_secs(5),
             request_timeout: Duration::from_secs(5),
+            backend_picker: BackendPickerKind::RoundRobin,
+            ewma_tau: Duration::from_secs(10),
         }
     }
 }
@@ -96,6 +107,59 @@ impl RetryBudget {
     }
 }
 
+trait BackendPicker: Sync {
+    fn pick_backend<'a>(&self, backends: Vec<&'a Backend>) -> &'a Backend;
+}
+
+pub struct RoundRobin {
+    index: AtomicUsize,
+}
+
+impl RoundRobin {
+    pub fn new() -> Self {
+        Self {
+            index: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl BackendPicker for RoundRobin {
+    fn pick_backend<'a>(&self, backends: Vec<&'a Backend>) -> &'a Backend {
+        let backend = backends[self.index.fetch_add(1, Ordering::Relaxed) % backends.len()];
+
+        backend
+    }
+}
+
+pub struct P2cPeakEwma {}
+
+impl P2cPeakEwma {
+    pub fn new() -> Self {
+        Self {}
+    }
+}
+
+impl BackendPicker for P2cPeakEwma {
+    fn pick_backend<'a>(&self, backends: Vec<&'a Backend>) -> &'a Backend {
+        let len = backends.len();
+
+        if len == 1 {
+            return backends[0];
+        }
+
+        let mut rng = rand::rng();
+
+        let i = rng.random_range(0..len);
+        let offset = rng.random_range(1..len);
+        let j = (i + offset) % len;
+
+        let a = backends[i];
+        let b = backends[j];
+
+        if a.cost() <= b.cost() { a } else { b }
+    }
+}
+
 enum ConnectionError {
     NoEnabledHealthyBackend,
     CouldNotConnect,
@@ -106,7 +170,7 @@ async fn get_connection<'a>(
     connection_pools: &ConnectionPools,
     tried_backends: &mut Vec<&'a String>,
     retry_budget: &RetryBudget,
-    index: &AtomicUsize,
+    backend_picker: &dyn BackendPicker,
 ) -> Result<(SendRequest<BoxBody<Bytes, hyper::Error>>, &'a Backend), ConnectionError> {
     let mut connection_result = None;
     let mut attempt_idx = 0;
@@ -126,8 +190,7 @@ async fn get_connection<'a>(
             return Err(ConnectionError::NoEnabledHealthyBackend);
         }
 
-        let backend = ready_for_use_backends
-            [index.fetch_add(1, Ordering::Relaxed) % ready_for_use_backends.len()];
+        let backend = backend_picker.pick_backend(ready_for_use_backends);
         debug!(backend = %backend.addr, attempt = attempt_idx, "routing to backend");
 
         match connection_pools.get_connection(&backend.addr).await {
@@ -157,6 +220,23 @@ async fn get_connection<'a>(
     };
 }
 
+struct ActiveRequestGuard<'a> {
+    backend: &'a Backend,
+}
+
+impl<'a> ActiveRequestGuard<'a> {
+    fn new(backend: &'a Backend) -> Self {
+        backend.active_requests.fetch_add(1, Ordering::Relaxed);
+        Self { backend }
+    }
+}
+
+impl Drop for ActiveRequestGuard<'_> {
+    fn drop(&mut self) {
+        self.backend.active_requests.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 // #[instrument] puts logs from each run of this fn in their own span, `skip_all` stops the macro from attaching all fn arguments to the span
 #[instrument(
     skip_all,
@@ -167,7 +247,7 @@ async fn handle_connection(
     backends: Arc<Vec<Backend>>,
     connection_pools: Arc<ConnectionPools>,
     retry_budget: Arc<RetryBudget>,
-    index: Arc<AtomicUsize>,
+    backend_picker: Arc<dyn BackendPicker + Send + Sync>,
     request_timeout: Duration,
 ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, Box<dyn std::error::Error + Send + Sync>> {
     //note: using BoxBody so I can return Incoming (streaming) to the client, while also being able to return Full responses for stuff like no healthy backend and stuff, which can't be done with Incoming only
@@ -215,7 +295,7 @@ async fn handle_connection(
             &connection_pools,
             &mut tried_backends,
             &retry_budget,
-            &index,
+            &*backend_picker,
         )
         .await
         {
@@ -243,10 +323,14 @@ async fn handle_connection(
         let backend_consecutive_failures = &backend.as_ref().unwrap().consecutive_failures;
         let backend_healthy = &backend.as_ref().unwrap().healthy;
 
+        let send_start = Instant::now();
+        let _active_request_guard = ActiveRequestGuard::new(backend.as_ref().unwrap());
         match tokio::time::timeout(request_timeout, sender.as_mut().unwrap().send_request(req))
             .await
         {
             Ok(Ok(r)) => {
+                let rtt_us = send_start.elapsed().as_micros() as u64;
+                backend.as_ref().unwrap().update_rtt(rtt_us);
                 res = Some(r);
                 backend_consecutive_failures.store(0, Ordering::Relaxed);
                 break;
@@ -257,6 +341,12 @@ async fn handle_connection(
                     debug!(error = ?e, "client request body failed");
                     return Ok(error_response(400, "client request body failed"));
                 }
+
+                //we are using request_timeout instead of how long the request took here, so this backend doesn't get good ewma score for returning errors fast
+                backend
+                    .as_ref()
+                    .unwrap()
+                    .update_rtt(request_timeout.as_micros() as u64);
 
                 warn!(backend = %backend_addr, attempt = attempt_idx, error = ?e, "sending request to backend failed");
 
@@ -272,6 +362,11 @@ async fn handle_connection(
                 last_error = Some(RequestError::Failed);
             }
             Err(_) => {
+                backend
+                    .as_ref()
+                    .unwrap()
+                    .update_rtt(request_timeout.as_micros() as u64);
+
                 warn!(
                     backend = %backend_addr,
                     attempt = attempt_idx,
@@ -327,6 +422,7 @@ async fn handle_admin_commands(
     admin_listener: TcpListener,
     backends: Arc<ArcSwap<Arc<Vec<Backend>>>>,
     connection_pools: Arc<ConnectionPools>,
+    tau_ms: u64,
 ) {
     loop {
         let mut stream = match admin_listener.accept().await {
@@ -418,7 +514,7 @@ async fn handle_admin_commands(
                             backends.rcu(|current_backends| {
                                 let mut new_backends =
                                     current_backends.iter().cloned().collect::<Vec<_>>();
-                                new_backends.push(Backend::new(addr.to_string()));
+                                new_backends.push(Backend::new(addr.to_string(), tau_ms));
 
                                 Arc::new(new_backends)
                             });
@@ -462,13 +558,16 @@ pub async fn run(
         .map(String::as_str)
         .collect::<Vec<_>>();
 
-    let index = Arc::new(AtomicUsize::new(0));
+    let backend_picker: Arc<dyn BackendPicker + Send + Sync> = match config.backend_picker {
+        BackendPickerKind::RoundRobin => Arc::new(RoundRobin::new()),
+        BackendPickerKind::P2cPeakEwma => Arc::new(P2cPeakEwma::new()),
+    };
     let retry_budget = Arc::new(RetryBudget::new(100, 10));
 
     let backends = Arc::new(ArcSwap::from_pointee(Arc::new(
         backends_addresses
             .iter()
-            .map(|&addr| Backend::new(addr))
+            .map(|&addr| Backend::new(addr, config.ewma_tau.as_millis() as u64))
             .collect::<Vec<_>>(),
     )));
 
@@ -484,6 +583,7 @@ pub async fn run(
         admin_listener,
         Arc::clone(&backends),
         Arc::clone(&connection_pools),
+        config.ewma_tau.as_millis() as u64,
     ));
 
     tokio::spawn(start_health_checker(
@@ -504,7 +604,7 @@ pub async fn run(
         let backends = Arc::clone(&backends);
         let connection_pools = Arc::clone(&connection_pools);
         let retry_budget = Arc::clone(&retry_budget);
-        let index = Arc::clone(&index);
+        let backend_picker = Arc::clone(&backend_picker);
 
         tokio::task::spawn(async move {
             let service = service_fn(move |req| {
@@ -513,7 +613,7 @@ pub async fn run(
                     Arc::clone(&backends.load()),
                     Arc::clone(&connection_pools),
                     Arc::clone(&retry_budget),
-                    Arc::clone(&index),
+                    Arc::clone(&backend_picker),
                     config.request_timeout,
                 )
             });
