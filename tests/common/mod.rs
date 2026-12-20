@@ -72,6 +72,7 @@ enum Behavior {
     Echo,
     Status(u16),
     CloseAfterResponse,
+    Delay(Duration),
 }
 
 async fn handle_connection(
@@ -128,6 +129,10 @@ async fn handle_connection(
                 .insert(CONNECTION, HeaderValue::from_static("close"));
 
             Ok(res)
+        }
+        Behavior::Delay(delay) => {
+            tokio::time::sleep(delay).await;
+            Ok(Response::new(Full::new(Bytes::from(name))))
         }
     }
 }
@@ -188,6 +193,10 @@ impl MockBackend {
         Self::start(name, Behavior::CloseAfterResponse).await
     }
 
+    pub async fn start_a_slow_backend(name: &'static str, delay: Duration) -> Self {
+        Self::start(name, Behavior::Delay(delay)).await
+    }
+
     pub fn make_normal(&self) {
         *self.state.behavior.lock().unwrap() = Behavior::Normal;
     }
@@ -198,6 +207,10 @@ impl MockBackend {
 
     pub fn make_hanging(&self) {
         *self.state.behavior.lock().unwrap() = Behavior::Hang;
+    }
+
+    pub fn make_slow(&self, delay: Duration) {
+        *self.state.behavior.lock().unwrap() = Behavior::Delay(delay);
     }
 
     async fn start(name: &'static str, behavior: Behavior) -> Self {
