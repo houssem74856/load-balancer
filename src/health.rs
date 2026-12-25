@@ -149,6 +149,11 @@ pub async fn start_health_checker(
                             .store(0, Ordering::Relaxed);
                         backend.consecutive_failures.store(0, Ordering::Relaxed);
                     }
+                } else {
+                    // a success while up breaks the failure streak
+                    backend
+                        .health_check_consecutive_failures
+                        .store(0, Ordering::Relaxed);
                 }
             } else {
                 if was_healthy {
@@ -168,6 +173,11 @@ pub async fn start_health_checker(
                             .store(0, Ordering::Relaxed);
                         connection_pools.empty_backend_connections(&backend.addr)
                     }
+                } else {
+                    // a failure while down breaks the success streak
+                    backend
+                        .health_check_consecutive_successes
+                        .store(0, Ordering::Relaxed);
                 }
             }
         }
