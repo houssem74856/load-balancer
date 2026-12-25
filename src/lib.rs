@@ -55,7 +55,7 @@ fn error_response(status: u16, msg: &str) -> Response<BoxBody<Bytes, hyper::Erro
     Response::builder()
         .status(status)
         .body(
-            Full::new(Bytes::from(Bytes::from(format!("{msg}\n"))))
+            Full::new(Bytes::from(format!("{msg}\n")))
                 .map_err(|e| match e {})
                 .boxed(),
         )
@@ -166,7 +166,7 @@ enum ConnectionError {
 }
 
 async fn get_connection<'a>(
-    backends: &'a Vec<Backend>,
+    backends: &'a [Backend],
     connection_pools: &ConnectionPools,
     tried_backends: &mut Vec<&'a String>,
     retry_budget: &RetryBudget,
@@ -215,9 +215,9 @@ async fn get_connection<'a>(
     }
 
     match connection_result {
-        Some((s, backend)) => return Ok((s, backend)),
-        None => return Err(ConnectionError::CouldNotConnect),
-    };
+        Some((s, backend)) => Ok((s, backend)),
+        None => Err(ConnectionError::CouldNotConnect),
+    }
 }
 
 struct ActiveRequestGuard<'a> {

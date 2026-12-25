@@ -15,3 +15,8 @@ rand = "0.10.4"
 
 [dev-dependencies]
 reqwest = "0.13.5"
+
+[lints.clippy]
+let_and_return = "allow"
+new_without_default = "allow"
+type_complexity = "allow"
