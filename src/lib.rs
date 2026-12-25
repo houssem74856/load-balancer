@@ -624,3 +624,21 @@ pub async fn run(
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_never_grows_past_its_max() {
+        let budget = RetryBudget::new(20, 10);
+
+        for _ in 0..100 {
+            budget.deposit();
+        }
+
+        assert!(budget.try_withdraw());
+        assert!(budget.try_withdraw());
+        assert!(!budget.try_withdraw());
+    }
+}

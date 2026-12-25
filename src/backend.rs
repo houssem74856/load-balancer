@@ -111,3 +111,24 @@ impl Backend {
         (active_requests + 1) * decayed_rtt_us
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtt_jumps_up_at_once_and_comes_down_gradually() {
+        let backend = Backend::new("test", 1000);
+
+        backend.update_rtt(5000);
+        assert_eq!(backend.rtt_us.load(Ordering::Relaxed), 5000);
+
+        // pretend one tau (1s) has passed
+        backend.last_updated_ms.fetch_sub(1000, Ordering::Relaxed);
+        backend.update_rtt(1000);
+
+        // rtt should be: 0.37 * 5000 + 0.63 * 1000 = 2480
+        let rtt = backend.rtt_us.load(Ordering::Relaxed);
+        assert!((2450..2500).contains(&rtt), "got {rtt}");
+    }
+}

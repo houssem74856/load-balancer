@@ -85,6 +85,75 @@ async fn http_health_check(backend_addr: &str) -> bool {
     }
 }
 
+fn apply_health_result(backend: &Backend, passed: bool, connection_pools: &ConnectionPools) {
+    let was_healthy = backend.healthy.load(Ordering::Relaxed);
+    let consecutive_successes = backend
+        .health_check_consecutive_successes
+        .load(Ordering::Relaxed);
+    let consecutive_failures = backend
+        .health_check_consecutive_failures
+        .load(Ordering::Relaxed);
+
+    debug!(
+        backend = %backend.addr,
+        passed,
+        was_healthy,
+        consecutive_successes,
+        consecutive_failures,
+        "health check finished"
+    );
+
+    if passed {
+        if !was_healthy {
+            let new_consecutive_successes = consecutive_successes.saturating_add(1);
+            backend
+                .health_check_consecutive_successes
+                .store(new_consecutive_successes, Ordering::Relaxed);
+            if new_consecutive_successes >= CONSECUTIVE_SUCCESSES_TO_MARK_HEALTHY {
+                info!(backend = %backend.addr, "backend is back up");
+
+                backend.healthy.store(true, Ordering::Relaxed);
+                backend
+                    .health_check_consecutive_successes
+                    .store(0, Ordering::Relaxed);
+                backend
+                    .health_check_consecutive_failures
+                    .store(0, Ordering::Relaxed);
+                backend.consecutive_failures.store(0, Ordering::Relaxed);
+            }
+        } else {
+            // a success while up breaks the failure streak
+            backend
+                .health_check_consecutive_failures
+                .store(0, Ordering::Relaxed);
+        }
+    } else {
+        if was_healthy {
+            let new_consecutive_failures = consecutive_failures.saturating_add(1);
+            backend
+                .health_check_consecutive_failures
+                .store(new_consecutive_failures, Ordering::Relaxed);
+            if new_consecutive_failures >= CONSECUTIVE_FAILURES_TO_MARK_UNHEALTHY {
+                warn!(backend = %backend.addr, "backend went down");
+
+                backend.healthy.store(false, Ordering::Relaxed);
+                backend
+                    .health_check_consecutive_successes
+                    .store(0, Ordering::Relaxed);
+                backend
+                    .health_check_consecutive_failures
+                    .store(0, Ordering::Relaxed);
+                connection_pools.empty_backend_connections(&backend.addr)
+            }
+        } else {
+            // a failure while down breaks the success streak
+            backend
+                .health_check_consecutive_successes
+                .store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 pub async fn start_health_checker(
     backends: Arc<ArcSwap<Arc<Vec<Backend>>>>,
     interval: Duration,
@@ -114,72 +183,57 @@ pub async fn start_health_checker(
 
         for (backend, handle) in backends_guard.iter().zip(handles) {
             let passed = handle.await.unwrap();
-            let was_healthy = backend.healthy.load(Ordering::Relaxed);
-            let consecutive_successes = backend
-                .health_check_consecutive_successes
-                .load(Ordering::Relaxed);
-            let consecutive_failures = backend
-                .health_check_consecutive_failures
-                .load(Ordering::Relaxed);
 
-            debug!(
-                backend = %backend.addr,
-                passed,
-                was_healthy,
-                consecutive_successes,
-                consecutive_failures,
-                "health check finished"
-            );
-
-            if passed {
-                if !was_healthy {
-                    let new_consecutive_successes = consecutive_successes.saturating_add(1);
-                    backend
-                        .health_check_consecutive_successes
-                        .store(new_consecutive_successes, Ordering::Relaxed);
-                    if new_consecutive_successes >= CONSECUTIVE_SUCCESSES_TO_MARK_HEALTHY {
-                        info!(backend = %backend.addr, "backend is back up");
-
-                        backend.healthy.store(true, Ordering::Relaxed);
-                        backend
-                            .health_check_consecutive_successes
-                            .store(0, Ordering::Relaxed);
-                        backend
-                            .health_check_consecutive_failures
-                            .store(0, Ordering::Relaxed);
-                        backend.consecutive_failures.store(0, Ordering::Relaxed);
-                    }
-                } else {
-                    // a success while up breaks the failure streak
-                    backend
-                        .health_check_consecutive_failures
-                        .store(0, Ordering::Relaxed);
-                }
-            } else {
-                if was_healthy {
-                    let new_consecutive_failures = consecutive_failures.saturating_add(1);
-                    backend
-                        .health_check_consecutive_failures
-                        .store(new_consecutive_failures, Ordering::Relaxed);
-                    if new_consecutive_failures >= CONSECUTIVE_FAILURES_TO_MARK_UNHEALTHY {
-                        warn!(backend = %backend.addr, "backend went down");
-
-                        backend.healthy.store(false, Ordering::Relaxed);
-                        backend
-                            .health_check_consecutive_successes
-                            .store(0, Ordering::Relaxed);
-                        backend
-                            .health_check_consecutive_failures
-                            .store(0, Ordering::Relaxed);
-                        connection_pools.empty_backend_connections(&backend.addr)
-                    }
-                } else {
-                    // a failure while down breaks the success streak
-                    backend
-                        .health_check_consecutive_successes
-                        .store(0, Ordering::Relaxed);
-                }
-            }
+            apply_health_result(backend, passed, &connection_pools);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_needs_full_streak_to_flip_health_status() {
+        let backend = Backend::new("test", 1000);
+        let pools = ConnectionPools::new(1, Duration::from_secs(1), vec![]);
+        let apply = |passed| apply_health_result(&backend, passed, &pools);
+        let healthy = || backend.healthy.load(Ordering::Relaxed);
+
+        // healthy -> unhealthy: broken streaks first
+        // no need to check streak if it only takes one to mark unhealthy
+        if CONSECUTIVE_FAILURES_TO_MARK_UNHEALTHY != 1 {
+            for _ in 1..CONSECUTIVE_FAILURES_TO_MARK_UNHEALTHY {
+                apply(false);
+            }
+            apply(true);
+            apply(false);
+
+            assert!(healthy(), "went down without a full streak");
+        }
+
+        // then a full streak
+        for _ in 0..CONSECUTIVE_FAILURES_TO_MARK_UNHEALTHY {
+            apply(false);
+        }
+        assert!(!healthy(), "full failure streak didn't take it down");
+
+        // unhealthy -> healthy: broken streaks first
+        // no need to check streak if it only takes one to mark healthy
+        if CONSECUTIVE_SUCCESSES_TO_MARK_HEALTHY != 1 {
+            for _ in 1..CONSECUTIVE_SUCCESSES_TO_MARK_HEALTHY {
+                apply(true);
+            }
+            apply(false);
+            apply(true);
+
+            assert!(!healthy(), "came back without a full streak");
+        }
+
+        // then a full streak
+        for _ in 0..CONSECUTIVE_SUCCESSES_TO_MARK_HEALTHY {
+            apply(true);
+        }
+        assert!(healthy(), "full success streak didn't bring it back");
     }
 }
