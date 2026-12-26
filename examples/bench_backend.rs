@@ -14,7 +14,7 @@ async fn handle_connection(
         tokio::time::sleep(delay).await;
     }
 
-    Ok(Response::new(Full::new(Bytes::from("ok"))))
+    Ok(Response::new(Full::new(Bytes::from("ok\n"))))
 }
 
 /* usage:

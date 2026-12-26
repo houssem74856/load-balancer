@@ -237,6 +237,25 @@ impl Drop for ActiveRequestGuard<'_> {
     }
 }
 
+type ClientResponseResult =
+    Result<Response<BoxBody<Bytes, hyper::Error>>, Box<dyn std::error::Error + Send + Sync>>;
+
+async fn track(response: impl Future<Output = ClientResponseResult>) -> ClientResponseResult {
+    let start = Instant::now();
+
+    let res = response.await;
+
+    let status = match &res {
+        Ok(r) => r.status().as_u16().to_string(),
+        Err(_) => "error".to_string(),
+    };
+    metrics::counter!("lb_requests_total", "status" => status).increment(1);
+
+    metrics::histogram!("lb_request_duration_seconds").record(start.elapsed().as_secs_f64());
+
+    res
+}
+
 // #[instrument] puts logs from each run of this fn in their own span, `skip_all` stops the macro from attaching all fn arguments to the span
 #[instrument(
     skip_all,
@@ -285,9 +304,13 @@ async fn handle_connection(
     let attempts_allowed = body.max_attempts();
     let mut tried_backends = Vec::new();
     for attempt_idx in 0..attempts_allowed {
-        if attempt_idx > 0 && !retry_budget.try_withdraw() {
-            warn!(attempt = attempt_idx, "retry budget exhausted");
-            break;
+        if attempt_idx > 0 {
+            if !retry_budget.try_withdraw() {
+                warn!(attempt = attempt_idx, "retry budget exhausted");
+                break;
+            }
+
+            metrics::counter!("lb_retries_total").increment(1);
         }
 
         (sender, backend) = match get_connection(
@@ -331,6 +354,7 @@ async fn handle_connection(
             Ok(Ok(r)) => {
                 let rtt_us = send_start.elapsed().as_micros() as u64;
                 backend.as_ref().unwrap().update_rtt(rtt_us);
+                metrics::counter!("lb_backend_attempts_total", "backend" => backend.as_ref().unwrap().addr.clone(), "outcome" => "ok").increment(1);
                 res = Some(r);
                 backend_consecutive_failures.store(0, Ordering::Relaxed);
                 break;
@@ -348,6 +372,7 @@ async fn handle_connection(
                     .unwrap()
                     .update_rtt(request_timeout.as_micros() as u64);
 
+                metrics::counter!("lb_backend_attempts_total", "backend" => backend.as_ref().unwrap().addr.clone(), "outcome" => "error").increment(1);
                 warn!(backend = %backend_addr, attempt = attempt_idx, error = ?e, "sending request to backend failed");
 
                 tried_backends.push(backend_addr);
@@ -367,6 +392,7 @@ async fn handle_connection(
                     .unwrap()
                     .update_rtt(request_timeout.as_micros() as u64);
 
+                metrics::counter!("lb_backend_attempts_total", "backend" => backend.as_ref().unwrap().addr.clone(), "outcome" => "timeout").increment(1);
                 warn!(
                     backend = %backend_addr,
                     attempt = attempt_idx,
@@ -608,14 +634,14 @@ pub async fn run(
 
         tokio::task::spawn(async move {
             let service = service_fn(move |req| {
-                handle_connection(
+                track(handle_connection(
                     req,
                     Arc::clone(&backends.load()),
                     Arc::clone(&connection_pools),
                     Arc::clone(&retry_budget),
                     Arc::clone(&backend_picker),
                     config.request_timeout,
-                )
+                ))
             });
 
             if let Err(e) = http1::Builder::new().serve_connection(io, service).await {

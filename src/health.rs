@@ -185,6 +185,16 @@ pub async fn start_health_checker(
             let passed = handle.await.unwrap();
 
             apply_health_result(backend, passed, &connection_pools);
+
+            metrics::gauge!("lb_backend_up", "backend" => backend.addr.clone()).set(
+                if backend.healthy.load(Ordering::Relaxed) {
+                    1.0
+                } else {
+                    0.0
+                },
+            );
+            metrics::gauge!("lb_backend_active_requests", "backend" => backend.addr.clone())
+                .set(backend.active_requests.load(Ordering::Relaxed) as f64);
         }
     }
 }
@@ -194,6 +204,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::reversed_empty_ranges)]
     fn backend_needs_full_streak_to_flip_health_status() {
         let backend = Backend::new("test", 1000);
         let pools = ConnectionPools::new(1, Duration::from_secs(1), vec![]);
