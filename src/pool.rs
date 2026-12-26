@@ -132,4 +132,11 @@ impl ConnectionPools {
             debug!(backend = %backend_addr, dropped, "emptied connection pool");
         }
     }
+
+    pub fn idle_count(&self, backend_addr: &str) -> usize {
+        self.pools
+            .load()
+            .get(backend_addr)
+            .map_or(0, |c| c.lock().unwrap().len())
+    }
 }

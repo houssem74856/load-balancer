@@ -17,8 +17,9 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, Version};
 use hyper_util::rt::TokioIo;
+use hyper_util::server::graceful::GracefulShutdown;
 use rand::RngExt;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
@@ -86,16 +87,23 @@ impl RetryBudget {
         }
     }
 
+    fn report(&self) {
+        metrics::gauge!("lb_retry_budget_tokens").set(self.tokens.load(Ordering::Relaxed) as f64);
+    }
+
     pub fn deposit(&self) {
         let _ = self
             .tokens
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
                 Some(t.saturating_add(1).min(self.max_tokens))
             });
+
+        self.report();
     }
 
     pub fn try_withdraw(&self) -> bool {
-        self.tokens
+        let allowed = self
+            .tokens
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
                 if t >= self.retry_cost {
                     Some(t - self.retry_cost)
@@ -103,7 +111,11 @@ impl RetryBudget {
                     None
                 }
             })
-            .is_ok()
+            .is_ok();
+
+        self.report();
+
+        allowed
     }
 }
 
@@ -566,11 +578,56 @@ async fn handle_admin_commands(
     }
 }
 
+async fn handle_health_requests(
+    health_listener: TcpListener,
+    backends: Arc<ArcSwap<Arc<Vec<Backend>>>>,
+    any_check_passed: Arc<AtomicBool>,
+) {
+    loop {
+        let stream = match health_listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                error!(error = %e, "health: accept error");
+                continue;
+            }
+        };
+        let io = TokioIo::new(stream);
+        let backends = Arc::clone(&backends);
+        let any_check_passed = Arc::clone(&any_check_passed);
+
+        tokio::spawn(async move {
+            let service = service_fn(move |req| {
+                let ready = any_check_passed.load(Ordering::Relaxed)
+                    && backends.load().iter().any(|b| b.is_enabled_and_healthy());
+
+                let status = match req.uri().path() {
+                    "/livez" => 200,
+                    "/readyz" if ready => 200,
+                    "/readyz" => 503,
+                    _ => 404,
+                };
+
+                async move {
+                    Response::builder()
+                        .status(status)
+                        .body(Empty::<Bytes>::new())
+                }
+            });
+
+            if let Err(e) = http1::Builder::new().serve_connection(io, service).await {
+                warn!(error = ?e, "health: error serving connection");
+            }
+        });
+    }
+}
+
 pub async fn run(
     config: Config,
     listener: TcpListener,
     admin_listener: TcpListener,
+    health_listener: TcpListener,
     backends_addresses: Vec<String>,
+    shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!(
         lb_addr = ?listener.local_addr(),
@@ -588,6 +645,7 @@ pub async fn run(
         BackendPickerKind::RoundRobin => Arc::new(RoundRobin::new()),
         BackendPickerKind::P2cPeakEwma => Arc::new(P2cPeakEwma::new()),
     };
+
     let retry_budget = Arc::new(RetryBudget::new(100, 10));
 
     let backends = Arc::new(ArcSwap::from_pointee(Arc::new(
@@ -605,6 +663,8 @@ pub async fn run(
         backends_addresses,
     ));
 
+    let any_check_passed = Arc::new(AtomicBool::new(false));
+
     tokio::spawn(handle_admin_commands(
         admin_listener,
         Arc::clone(&backends),
@@ -612,14 +672,28 @@ pub async fn run(
         config.ewma_tau.as_millis() as u64,
     ));
 
+    tokio::spawn(handle_health_requests(
+        health_listener,
+        Arc::clone(&backends),
+        Arc::clone(&any_check_passed),
+    ));
+
     tokio::spawn(start_health_checker(
         Arc::clone(&backends),
         config.health_check_interval,
         Arc::clone(&connection_pools),
+        any_check_passed,
     ));
 
+    let graceful = GracefulShutdown::new();
+    tokio::pin!(shutdown);
+
     loop {
-        let stream = match listener.accept().await {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = &mut shutdown => break,
+        };
+        let stream = match accepted {
             Ok((stream, _)) => stream,
             Err(e) => {
                 error!(error = %e, "accept error");
@@ -631,6 +705,7 @@ pub async fn run(
         let connection_pools = Arc::clone(&connection_pools);
         let retry_budget = Arc::clone(&retry_budget);
         let backend_picker = Arc::clone(&backend_picker);
+        let watcher = graceful.watcher();
 
         tokio::task::spawn(async move {
             let service = service_fn(move |req| {
@@ -644,11 +719,23 @@ pub async fn run(
                 ))
             });
 
-            if let Err(e) = http1::Builder::new().serve_connection(io, service).await {
+            let connection = watcher.watch(http1::Builder::new().serve_connection(io, service));
+
+            if let Err(e) = connection.await {
                 warn!(error = ?e, "error serving connection");
             }
         });
     }
+
+    drop(listener); // stop accepting
+    info!("draining");
+
+    tokio::select! {
+        _ = graceful.shutdown() => info!("drained"),
+        _ = tokio::time::sleep(Duration::from_secs(25)) => warn!("drain timed out"),
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

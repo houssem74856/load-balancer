@@ -6,7 +6,7 @@ use hyper::body::{Bytes, Incoming};
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tracing::{Instrument, debug, info, instrument, warn};
@@ -85,7 +85,12 @@ async fn http_health_check(backend_addr: &str) -> bool {
     }
 }
 
-fn apply_health_result(backend: &Backend, passed: bool, connection_pools: &ConnectionPools) {
+fn apply_health_result(
+    backend: &Backend,
+    passed: bool,
+    connection_pools: &ConnectionPools,
+    any_check_passed: &AtomicBool,
+) {
     let was_healthy = backend.healthy.load(Ordering::Relaxed);
     let consecutive_successes = backend
         .health_check_consecutive_successes
@@ -104,6 +109,8 @@ fn apply_health_result(backend: &Backend, passed: bool, connection_pools: &Conne
     );
 
     if passed {
+        any_check_passed.store(true, Ordering::Relaxed);
+
         if !was_healthy {
             let new_consecutive_successes = consecutive_successes.saturating_add(1);
             backend
@@ -158,6 +165,7 @@ pub async fn start_health_checker(
     backends: Arc<ArcSwap<Arc<Vec<Backend>>>>,
     interval: Duration,
     connection_pools: Arc<ConnectionPools>,
+    any_check_passed: Arc<AtomicBool>,
 ) {
     info!(
         interval_ms = interval.as_millis() as u64,
@@ -184,7 +192,7 @@ pub async fn start_health_checker(
         for (backend, handle) in backends_guard.iter().zip(handles) {
             let passed = handle.await.unwrap();
 
-            apply_health_result(backend, passed, &connection_pools);
+            apply_health_result(backend, passed, &connection_pools, &any_check_passed);
 
             metrics::gauge!("lb_backend_up", "backend" => backend.addr.clone()).set(
                 if backend.healthy.load(Ordering::Relaxed) {
@@ -195,6 +203,8 @@ pub async fn start_health_checker(
             );
             metrics::gauge!("lb_backend_active_requests", "backend" => backend.addr.clone())
                 .set(backend.active_requests.load(Ordering::Relaxed) as f64);
+            metrics::gauge!("lb_pool_idle_connections", "backend" => backend.addr.clone())
+                .set(connection_pools.idle_count(&backend.addr) as f64);
         }
     }
 }
@@ -208,7 +218,8 @@ mod tests {
     fn backend_needs_full_streak_to_flip_health_status() {
         let backend = Backend::new("test", 1000);
         let pools = ConnectionPools::new(1, Duration::from_secs(1), vec![]);
-        let apply = |passed| apply_health_result(&backend, passed, &pools);
+        let any_check_passed = AtomicBool::new(false);
+        let apply = |passed| apply_health_result(&backend, passed, &pools, &any_check_passed);
         let healthy = || backend.healthy.load(Ordering::Relaxed);
 
         // healthy -> unhealthy: broken streaks first
